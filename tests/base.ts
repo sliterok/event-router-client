@@ -1,33 +1,26 @@
 import { EventRouterClient } from '../src';
 
-const client = new EventRouterClient({ baseURL: 'http://localhost:3000' });
+const client = new EventRouterClient();
 
 test()
 async function test() {
-    // Callback style
+    await client.connect()
     const sub = client.subscribe(
-        { 'detail-type': ['order'], detail: { status: [{ prefix: 'created' }] } },
-        { longPollMs: 25_000 }
+        { source: ['app.orders'], detail: { status: [{ prefix: 'created' }] } }
     );
-    const off = sub.on(e => console.log('event:', e));
-    const iter = client.subscribe({ source: ['app.orders'] });
-    // Async iterator style
+
+    sub.on(e => console.log('cb:', e));
+
     (async () => {
-        for await (const ev of iter) {
+        let i = 0;
+        for await (const ev of sub) {
             console.log('iter:', ev);
+            if (++i === 2) { sub.close(); break; }
         }
     })();
 
-    // Publish
-    await client.publish({
-        source: 'app.orders',
-        'detail-type': 'order',
-        detail: { status: 'created.v1', id: 'o-1' },
-    });
+    await client.publish({ source: 'app.orders', detail: { status: 'created.v1', id: 'o-1' } });
+    await client.publish({ source: 'app.orders', detail: { status: 'created.v2', id: 'o-2' } });
 
-    // Stop a subscription
-    off();      // remove the callback
-    sub.close(); // end the long-poll loop
-    iter.close() // end iterator long-poll loop
-
+    setTimeout(() => client.close(), 2000);
 }

@@ -5,9 +5,12 @@ settings:
   excludeLinksFromLockfile: false
 
 devDependencies:
+  '@types/node':
+    specifier: ^24.8.0
+    version: 24.8.0
   vite:
     specifier: ^7.1.10
-    version: 7.1.10
+    version: 7.1.10(@types/node@24.8.0)
   vite-plugin-node:
     specifier: ^7.0.0
     version: 7.0.0(vite@7.1.10)
@@ -436,6 +439,12 @@ packages:
     resolution: {integrity: sha512-dWHzHa2WqEXI/O1E9OjrocMTKJl2mSrEolh1Iomrv6U+JuNwaHXsXx9bLu5gG7BUWFIN0skIQJQ/L1rIex4X6w==}
     dev: true
 
+  /@types/node@24.8.0:
+    resolution: {integrity: sha512-5x08bUtU8hfboMTrJ7mEO4CpepS9yBwAqcL52y86SWNmbPX8LVbNs3EP4cNrIZgdjk2NAlP2ahNihozpoZIxSg==}
+    dependencies:
+      undici-types: 7.14.0
+    dev: true
+
   /ansi-styles@4.3.0:
     resolution: {integrity: sha512-zbB9rCJAT1rbjiVDb2hqKFHNYLxgtk8NURxZ3IZwD3F6NtxbXZQCnnSi1Lkx+IDohdPlFp222wVALIheZJQSEg==}
     engines: {node: '>=8'}
@@ -627,6 +636,10 @@ packages:
       picomatch: 4.0.3
     dev: true
 
+  /undici-types@7.14.0:
+    resolution: {integrity: sha512-QQiYxHuyZ9gQUIrmPo3IA+hUl4KYk8uSA7cHrcKd/l3p1OTpZcM0Tbp9x7FAtXdAYhlasd60ncPpgu6ihG6TOA==}
+    dev: true
+
   /vite-plugin-node@7.0.0(vite@7.1.10):
     resolution: {integrity: sha512-FZqTHvCXUu+U8i6qMtlZCrEvlelUioEf6J4S77XHpZk73frveqKVot60W0hpbffv5OMECXYwP/LAiTGAOLN4/g==}
     peerDependencies:
@@ -640,12 +653,12 @@ packages:
       chalk: 4.1.2
       debounce: 2.2.0
       debug: 4.4.3
-      vite: 7.1.10
+      vite: 7.1.10(@types/node@24.8.0)
     transitivePeerDependencies:
       - supports-color
     dev: true
 
-  /vite@7.1.10:
+  /vite@7.1.10(@types/node@24.8.0):
     resolution: {integrity: sha512-CmuvUBzVJ/e3HGxhg6cYk88NGgTnBoOo7ogtfJJ0fefUWAxN/WDSUa50o+oVBxuIhO8FoEZW0j2eW7sfjs5EtA==}
     engines: {node: ^20.19.0 || >=22.12.0}
     hasBin: true
@@ -685,6 +698,7 @@ packages:
       yaml:
         optional: true
     dependencies:
+      '@types/node': 24.8.0
       esbuild: 0.25.11
       fdir: 6.5.0(picomatch@4.0.3)
       picomatch: 4.0.3
