@@ -3,13 +3,13 @@ type Json = Record<string, any>;
 export type EventPattern = Record<string, unknown>;
 
 export interface ClientOptions {
-    baseURL: string;                         // e.g., 'http://localhost:3000'
-    defaultLongPollMs?: number;              // server-side hold time for /subscribe
-    requestTimeoutPadMs?: number;            // client abort padding above longPollMs
-    maxBackoffMs?: number;                   // cap for network error backoff
+    baseURL: string;
+    defaultLongPollMs?: number;
+    requestTimeoutPadMs?: number;
+    maxBackoffMs?: number;
     headers?: HeadersInit;
-    fetchImpl?: typeof fetch;                // custom fetch (node <18)
-    dedupe?: boolean;                        // drop repeated event.id in a subscription
+    fetchImpl?: typeof fetch;
+    dedupe?: boolean;
 }
 
 export interface PublishResponse {
@@ -18,8 +18,8 @@ export interface PublishResponse {
 }
 
 export interface SubscribeOptions {
-    longPollMs?: number;     // per-call override
-    signal?: AbortSignal;    // external cancellation
+    longPollMs?: number;
+    signal?: AbortSignal;
 }
 
 export interface Subscription<T = any> {
@@ -56,8 +56,6 @@ export class EventRouterClient {
             body: JSON.stringify(event),
             headers: { 'content-type': 'application/json' },
         });
-
-        // server returns 202 with {"delivered":n,"waiting":m}
         return res as PublishResponse;
     }
 
@@ -69,16 +67,29 @@ export class EventRouterClient {
         const longPollMs = Math.max(1000, Math.min(120_000, Math.floor(opts.longPollMs ?? this.defaultLongPollMs)));
         const listeners = new Set<(e: T) => void>();
         const seenIds = new Set<string>();
+        const loopAbort = new AbortController();
+
         let closed = false;
         let backoff = 0;
 
-        // queue for async iterator
+        if (opts.signal) {
+            if (opts.signal.aborted) {
+                closed = true;
+                loopAbort.abort();
+            } else {
+                opts.signal.addEventListener('abort', () => {
+                    closed = true;
+                    loopAbort.abort();
+                }, { once: true });
+            }
+        }
+
         let pullResolve: ((v: IteratorResult<T>) => void) | null = null;
         const queue: T[] = [];
 
         const push = (ev: T) => {
             for (const fn of listeners) {
-                try { fn(ev); } catch { /* ignore user handler error */ }
+                try { fn(ev); } catch { /* ignore */ }
             }
             if (pullResolve) {
                 const r = pullResolve;
@@ -90,32 +101,28 @@ export class EventRouterClient {
         };
 
         const next = (): Promise<IteratorResult<T>> => {
-            if (queue.length > 0) {
-                return Promise.resolve({ value: queue.shift() as T, done: false });
-            }
+            if (queue.length > 0) return Promise.resolve({ value: queue.shift() as T, done: false });
             if (closed) return Promise.resolve({ value: undefined as any, done: true });
             return new Promise<IteratorResult<T>>(res => (pullResolve = res));
         };
 
         const doLongPoll = async () => {
             const fetcher = this.fetchImpl;
+
             while (!closed) {
-                // external cancellation joins our internal one
-                const ctrl = new AbortController();
-                const timer = setTimeout(() => ctrl.abort(), longPollMs + this.requestTimeoutPadMs);
-                const body = JSON.stringify({ pattern, timeoutMs: longPollMs });
+                const timeoutCtrl = new AbortController();
+                const timeoutId = setTimeout(() => timeoutCtrl.abort(), longPollMs + this.requestTimeoutPadMs);
 
                 try {
                     const res = await fetcher(`${this.baseURL}/subscribe`, {
                         method: 'POST',
                         headers: { 'content-type': 'application/json', ...this.headers },
-                        body,
-                        signal: opts.signal ? anySignal([opts.signal, ctrl.signal]) : ctrl.signal,
+                        body: JSON.stringify({ pattern, timeoutMs: longPollMs }),
+                        signal: anySignal([loopAbort.signal, timeoutCtrl.signal, opts.signal]),
                     });
 
-                    clearTimeout(timer);
+                    clearTimeout(timeoutId);
 
-                    // 204 = timeout: immediately reissue (small jitter)
                     if (res.status === 204) {
                         backoff = 0;
                         await sleep(jitter(40, 120));
@@ -123,12 +130,10 @@ export class EventRouterClient {
                     }
 
                     if (!res.ok) {
-                        // 4xx likely caller bug: stop
                         if (res.status >= 400 && res.status < 500) {
                             const text = await safeText(res);
                             throw new Error(`subscribe failed ${res.status}: ${text}`);
                         }
-                        // 5xx: retry with backoff
                         backoff = nextBackoff(backoff, this.maxBackoffMs);
                         await sleep(jitter(backoff * 0.5, backoff * 1.5));
                         continue;
@@ -140,11 +145,11 @@ export class EventRouterClient {
                     for (const ev of arr) {
                         if (this.dedupe) {
                             const id = (ev as any)?.id;
-                            if (id && typeof id === 'string') {
+                            if (typeof id === 'string') {
                                 if (seenIds.has(id)) continue;
                                 seenIds.add(id);
                                 if (seenIds.size > 50_000) {
-                                    // simple leak guard
+                                    // simple leak guard (drop an arbitrary item)
                                     for (const x of seenIds) { seenIds.delete(x); break; }
                                 }
                             }
@@ -153,25 +158,19 @@ export class EventRouterClient {
                     }
 
                     backoff = 0;
-                    continue;
                 } catch (e: any) {
-                    clearTimeout(timer);
-                    if (closed) break;
-                    // Abort from external signal or close() should stop the loop
+                    clearTimeout(timeoutId);
+                    if (closed || loopAbort.signal.aborted || opts.signal?.aborted) break;
                     if (e?.name === 'AbortError') {
-                        if (opts.signal?.aborted || closed) break;
-                        // request-level timeout → immediate retry with tiny jitter
                         await sleep(jitter(30, 90));
                         continue;
                     }
-                    // network error → exponential backoff
                     backoff = nextBackoff(backoff, this.maxBackoffMs);
                     await sleep(jitter(backoff * 0.5, backoff * 1.5));
                 }
             }
         };
 
-        // kick off the loop
         void doLongPoll();
 
         return {
@@ -183,6 +182,7 @@ export class EventRouterClient {
             close() {
                 if (closed) return;
                 closed = true;
+                loopAbort.abort(); // immediately abort in-flight long-poll
                 if (pullResolve) {
                     const r = pullResolve;
                     pullResolve = null;
@@ -198,21 +198,16 @@ export class EventRouterClient {
                         yield value;
                     }
                 } finally {
-                    // ensure we stop loop if consumer breaks early
                     if (!closed) this.close();
                 }
             },
         };
     }
 
-    // ---- internals ----
     private async fetchJson(path: string, init: RequestInit = {}) {
         const res = await (this.fetchImpl)(
             `${this.baseURL}${path}`,
-            {
-                ...init,
-                headers: { ...(init.headers || {}), ...(this.headers || {}) },
-            },
+            { ...init, headers: { ...(init.headers || {}), ...(this.headers || {}) } },
         );
         if (!res.ok) {
             const text = await safeText(res);
@@ -237,13 +232,13 @@ function sleep(ms: number) {
     return new Promise<void>(r => setTimeout(r, ms));
 }
 
-function anySignal(signals: AbortSignal[]): AbortSignal {
+function anySignal(signals: (AbortSignal | undefined)[]): AbortSignal {
+    const live = signals.filter((s): s is AbortSignal => !!s);
+    if (live.length === 0) return new AbortController().signal;
+    for (const s of live) if (s.aborted) return s;
     const ctrl = new AbortController();
     const onAbort = () => ctrl.abort();
-    for (const s of signals) {
-        if (s.aborted) return s;
-        s.addEventListener('abort', onAbort, { once: true });
-    }
+    for (const s of live) s.addEventListener('abort', onAbort, { once: true });
     return ctrl.signal;
 }
 
