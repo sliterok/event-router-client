@@ -46,6 +46,7 @@ export interface ClientOptions {
     port?: number;
     backoffMaxMs?: number;
 }
+
 export interface Subscription<T = any> {
     subId: string;
     pattern: Json;
@@ -63,11 +64,11 @@ export class EventRouterClient {
     private backoff = 0;
     private backoffMax: number;
     private connecting = false;
-    private closed = false;
+    private _closed = false;
     private reqId = 1;
+
     private pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
     private subs = new Map<string, SubCtx<any>>();
-    private loopAbort = new AbortController();
 
     constructor(opts: ClientOptions = {}) {
         this.host = opts.host ?? '127.0.0.1';
@@ -75,11 +76,13 @@ export class EventRouterClient {
         this.backoffMax = opts.backoffMaxMs ?? 5000;
     }
 
+    get closed() { return this._closed; }
+
     async connect() {
-        if (this.connecting || this.sock?.writable) return;
+        if (this.connecting || this.sock?.writable || this._closed) return;
         this.connecting = true;
 
-        while (!this.closed) {
+        while (!this._closed) {
             try {
                 await new Promise<void>((resolve, reject) => {
                     const s = net.createConnection({ host: this.host, port: this.port });
@@ -108,16 +111,21 @@ export class EventRouterClient {
             for (const msg of this.decoder.push(chunk)) this.onMsg(msg);
         });
         s.on('close', () => {
-            if (this.closed) return;
+            if (this._closed) return;
             this.connect(); // auto-reconnect
         });
         s.on('error', () => { });
     }
 
+    // NEVER throws — returns rejected Promise if not connected
     private send(m: C2S): Promise<void> {
-        if (!this.sock || !this.sock.writable) throw new Error('not connected');
-        const ok = this.sock.write(encode(m));
-        return ok ? Promise.resolve() : new Promise<void>(r => this.sock!.once('drain', r));
+        return new Promise<void>((resolve, reject) => {
+            const s = this.sock;
+            if (!s || !s.writable) return reject(new Error('not connected'));
+            const ok = s.write(encode(m));
+            if (ok) resolve();
+            else s.once('drain', () => resolve());
+        });
     }
 
     private onMsg(m: S2C) {
@@ -128,8 +136,9 @@ export class EventRouterClient {
                 break;
             }
             case 'error': {
-                // fail any pending publish expecting ack
-                for (const [id, p] of this.pending) { p.reject(new Error(m.message)); this.pending.delete(id); }
+                // fail all pending publish promises
+                for (const [id, p] of this.pending) { p.reject(new Error(m.message)); }
+                this.pending.clear();
                 break;
             }
             case 'event': {
@@ -152,18 +161,20 @@ export class EventRouterClient {
             this.pending.set(reqId, { resolve, reject });
             setTimeout(() => {
                 if (this.pending.delete(reqId)) reject(new Error('publish ack timeout'));
-            }, 15000)
+            }, 15000).unref();
         });
     }
 
-    subscribe<T = any>(pattern: Json, opts: { signal?: AbortSignal } = {}): Subscription<T> {
+    subscribe<T = any>(pattern: Json): Subscription<T> {
         if (!pattern || typeof pattern !== 'object' || Array.isArray(pattern)) {
             throw new Error('pattern must be an object');
         }
         const subId = crypto.randomUUID();
-        const sub = new SubCtx<T>(subId, pattern, this, opts.signal);
+        const sub = new SubCtx<T>(subId, pattern, this);
         this.subs.set(subId, sub as SubCtx<any>);
-        void this.connect().then(() => this.send({ op: 'subscribe', subId, pattern }).catch(() => { }));
+        void this.connect().then(() =>
+            this.send({ op: 'subscribe', subId, pattern }).catch(() => { })
+        );
         return sub;
     }
 
@@ -175,19 +186,28 @@ export class EventRouterClient {
     }
 
     async close() {
-        if (this.closed) return;
-        this.closed = true;
-        this.loopAbort.abort();
+        if (this._closed) return;
+        this._closed = true;
+
+        // reject all in-flight publish acks immediately
+        for (const [, p] of this.pending) p.reject(new Error('client closed'));
+        this.pending.clear();
+
+        // close all subs locally (no need to send unsubscribe; server clears on socket close)
         for (const s of this.subs.values()) s._forceClose();
         this.subs.clear();
-        if (this.sock) try { this.sock.destroy(); } catch { }
+
+        if (this.sock) {
+            try { this.sock.destroy(); } catch { }
+        }
     }
 
     _unsubscribe(subId: string) {
         const s = this.subs.get(subId);
         if (!s) return;
         this.subs.delete(subId);
-        if (!this.closed) this.send({ op: 'unsubscribe', subId }).catch(() => { });
+        // best-effort notify; safe if disconnected
+        void this.send({ op: 'unsubscribe', subId }).catch(() => { });
     }
 
     private nextBackoff() {
@@ -203,12 +223,7 @@ class SubCtx<T> implements Subscription<T> {
     private pullResolve: ((v: IteratorResult<T>) => void) | null = null;
     private abort = new AbortController();
 
-    constructor(public subId: string, public pattern: Json, private client: EventRouterClient, external?: AbortSignal) {
-        if (external) {
-            if (external.aborted) this.close();
-            else external.addEventListener('abort', () => this.close(), { once: true });
-        }
-    }
+    constructor(public subId: string, public pattern: Json, private client: EventRouterClient) { }
 
     on(handler: (e: T) => void) {
         this.listeners.add(handler);
@@ -227,38 +242,43 @@ class SubCtx<T> implements Subscription<T> {
     close() {
         if (this.closed) return;
         this.closed = true;
-        this.abort.abort(); // abort pending iterator waits
+        this.abort.abort(); // wake iterator immediately
         this.client._unsubscribe(this.subId);
         if (this.pullResolve) {
             const r = this.pullResolve; this.pullResolve = null; r({ value: undefined as any, done: true });
         }
     }
 
-    _forceClose() { // client shutdown path
+    _forceClose() {
         if (this.closed) return;
         this.closed = true;
         this.abort.abort();
         if (this.pullResolve) { const r = this.pullResolve; this.pullResolve = null; r({ value: undefined as any, done: true }); }
     }
 
-    get [Symbol.asyncIterator]() {
-        return async function* (this: SubCtx<T>) {
-            try {
-                while (!this.closed) {
-                    if (this.queue.length > 0) { yield this.queue.shift() as T; continue; }
-                    const next = await new Promise<IteratorResult<T>>(res => {
-                        if (this.closed) return res({ value: undefined as any, done: true });
-                        this.pullResolve = res;
-                        // if user wants, they can abort via external AbortSignal -> we already tie it to this.abort
-                        this.abort.signal.addEventListener('abort', () => res({ value: undefined as any, done: true }), { once: true });
-                    });
-                    if (next.done) return;
-                    yield next.value as T;
-                }
-            } finally {
-                if (!this.closed) this.close();
+    [Symbol.asyncIterator](): AsyncIterator<T> {
+        const self = this;
+        return {
+            async next(): Promise<IteratorResult<T>> {
+                if (self.closed) return { value: undefined as any, done: true };
+                if (self.queue.length > 0) return { value: self.queue.shift() as T, done: false };
+                return new Promise<IteratorResult<T>>(res => {
+                    if (self.closed) return res({ value: undefined as any, done: true });
+                    self.pullResolve = res;
+                    self.abort.signal.addEventListener('abort', () => {
+                        res({ value: undefined as any, done: true });
+                    }, { once: true });
+                });
+            },
+            async return(): Promise<IteratorResult<T>> {
+                self.close();
+                return { value: undefined as any, done: true };
+            },
+            async throw(e?: any): Promise<IteratorResult<T>> {
+                self.close();
+                return Promise.reject(e);
             }
-        }.bind(this);
+        };
     }
 }
 
