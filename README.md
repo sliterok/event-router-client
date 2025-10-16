@@ -1,6 +1,6 @@
 # event-router-client
 
-TypeScript client for the [Event Router](https://www.npmjs.com/package/event-router-server).  
+TypeScript client for the [Event Router](https://github.com/sliterok/event-router-server).  
 Supports **publish**, **subscribe** (callback + async iterator), **auto-reconnect**, and **clean close** using `AbortController`.
 
 ## Install

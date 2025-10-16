@@ -156,7 +156,13 @@ export class EventRouterClient {
     async publish<T extends Json = any>(event: T): Promise<number> {
         await this.connect();
         const reqId = this.reqId++;
-        await this.send({ op: 'publish', reqId, event });
+        try {
+            await this.send({ op: 'publish', reqId, event });
+        } catch (err) {
+            console.error("Failed to publish due to connection error", err)
+            return 0
+        }
+
         return new Promise<number>((resolve, reject) => {
             this.pending.set(reqId, { resolve, reject });
             setTimeout(() => {
